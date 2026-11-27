@@ -5,7 +5,7 @@ agents are working, which are waiting for an answer, which are idle, how full ea
 preview of the selected pane.
 
 It never calls a model, so watching it costs no tokens. It reads state with `tmux list-panes` and `tmux capture-pane`
-and never sends keys into a session.
+and local session files. Unbound resumed Codex sessions may receive `/status` to recover their session id.
 
 ## Install
 
@@ -20,6 +20,25 @@ fleet
 `fleet.sh` is a plain-text version of the same table that needs only bash and python3. It suits `watch -n 30 ./fleet.sh`
 or a quick look over ssh. Flags: `-a` all sessions, `-w` also print the last pane lines of busy sessions, and an
 optional name filter.
+
+## Start an agent
+
+Run from your project directory. The corresponding CLI must be installed.
+
+```sh
+fleet codex
+fleet claude
+fleet codexq resume
+```
+
+This creates a tmux session in the current directory and opens the agent directly. Detach (`prefix` + `d`) to return
+to the dashboard; the agent keeps running. Running `fleet` alone opens the dashboard without starting an agent.
+
+Commands starting with `codex` or `claude` are supported, including Bash and Zsh aliases/functions in `.bashrc` or
+`.zshrc`. Extra arguments go to the agent. Codex commands add `--no-daemon` to keep their session files accessible;
+the installed Codex CLI must support that option. New sessions receive the current terminal's environment.
+
+`fleet --json` prints a session snapshot without opening the dashboard or sending keys.
 
 ## Keys
 
@@ -39,8 +58,8 @@ or end the session it runs in.
 
 ## How state is decided
 
-State comes from the text on the pane, so it depends on what the agent prints. The rules were checked against Claude
-Code panes.
+Claude Code state comes from the text on the pane, so it depends on what the agent prints. The rules were checked
+against Claude Code panes.
 
 | State | Rule |
 |---|---|
@@ -72,9 +91,29 @@ plan lists them with their age, the command (unwrapped from Claude Code's shell 
 innermost process running under it at the moment. Processes that were detached from the agent (`nohup`, `setsid`,
 pods on other hosts) are not attributed to it.
 
-A subagent list alone does not count as work, because finished subagents stay listed with a frozen timer. Other agents
-(Codex, cursor-agent) are recognised as agent panes, but their working state is detected only through an
-`esc to interrupt` hint.
+A subagent list alone does not count as work, because finished subagents stay listed with a frozen timer.
+Cursor-agent panes use the `esc to interrupt` hint.
+
+## Codex support
+
+Codex state comes from its JSONL transcripts and SQLite databases. WORK follows recorded turn starts and ends on
+completion or interruption. ASK requires an unanswered `request_user_input` call; unrecorded permission dialogs
+cannot reliably be detected. The idle and sh rules are the same as above. LAST and the preview use pane text, as
+for Claude Code.
+
+CONTEXT uses the latest request's tokens and context window. PLAN reads `update_plan` calls. TASK shows the active
+plan step, then Codex's own session name, its original title or the directory. IDLE uses the last response or
+completed turn; CACHE stays blank. Missing file data leaves the corresponding fields blank.
+
+The quota header shows the remaining percentage for each recorded window, reset time and reading age. These are
+file snapshots, not live balance queries. Some third-party providers return no quota. Context usage is not an
+account balance. Custom Codex homes are supported; `fleet.sh` uses `fleet --json` for Codex data.
+
+For resumed sessions without their own transcript handle, fleet can run `/status` in the background to recover or
+recheck the binding once a minute. It waits until the session is detached and the whole input box is empty,
+leaving drafts and attached sessions alone.
+Set `FLEET_CODEX_STATUS_PROBE=0` to disable this. Existing shared-daemon sessions may have missing data until bound;
+restarting through `fleet codex resume` gives them their own backend and session files.
 
 ## Optional settings
 

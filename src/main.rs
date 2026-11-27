@@ -1,14 +1,15 @@
 //! fleet: a read-only dashboard of every tmux session that runs a coding agent.
-//! It reads with `tmux list-panes` and `tmux capture-pane` and never calls a model. It never sends keys into a session.
-//! Two actions change anything, both started by the person at the keyboard: Enter attaches to a session (detach returns
+//! It reads tmux and local agent files without model calls. Unbound resumed Codex sessions can receive /status probes.
+//! Explicit user actions: optional codex/claude arguments launch a session; Enter attaches (detach returns
 //! here), x kills a session after a typed confirmation, and n renames a session.
 //!
-//! State rules (checked against real panes, 2026-11-21):
+//! Claude pane state rules (checked against real panes, 2026-11-21):
 //!   ASK   a selection dialog is on screen (`❯ 1. ...` option list, or an "Enter to select/confirm" footer).
 //!   WORK  the newest spinner line is the live form `✻ Verb… (12s · ...)` rather than the finished form
 //!         `✻ Verbed for 12s`, or a listed subagent's timer moved since the last refresh.
 //!         A subagent list alone is not work: finished subagents stay listed with a frozen timer for days.
 //!   idle  an agent pane with neither; sh = no agent in the pane.
+//! Codex state, model, context, task and quota are read exclusively from session files and SQLite; LAST uses pane output.
 //! IDLE = time since the last "· done HH:MM" turn stamp (tmux activity only as a fallback); JOBS = running child
 //! commands of the agent process, from one `ps` snapshot per refresh.
 use std::{
@@ -18,6 +19,11 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod codex;
+mod codex_store;
+mod codex_probe;
+mod launch;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{prelude::*, widgets::*};
@@ -86,6 +92,12 @@ enum St {
 #[derive(Clone)]
 struct Row {
     st: St,
+    codex: bool,
+    needs_probe: bool,
+    quota: Option<Usage>,
+    quota_windows: Vec<Usage>,
+    provider: String,
+    quota_status: String,
     idle: u64,
     name: String,
     pane: String,
@@ -262,16 +274,19 @@ impl Procs {
     /// The agent process in a pane: the first process at or below the pane's shell that runs claude, codex or cursor-agent.
     fn agent(&self, root: u32) -> Option<u32> {
         let mut stack = vec![root];
+        let mut found = None;
         while let Some(p) = stack.pop() {
             let a = self.args(p);
             let exe = a.split_whitespace().next().unwrap_or("");
             let base = exe.rsplit('/').next().unwrap_or("");
-            if matches!(base, "claude" | "codex" | "cursor-agent") || (base == "node" && a.contains("claude")) {
-                return Some(p);
+            if matches!(base, "claude" | "codex" | "cursor-agent") || (base == "node" && a.split_whitespace().skip(1).take(1).any(|x| x.ends_with("/claude") || x.ends_with("/claude/cli.js") || x.ends_with("/codex") || x.ends_with("/codex.js"))) {
+                found = Some(p);
+                // Follow only agent wrappers; their native child owns the tool processes.
+                if base != "node" { return found; }
             }
             stack.extend(self.children(p).iter().rev());
         }
-        None
+        found
     }
     /// The deepest, newest process under `pid` (what the command is doing right now).
     fn leaf(&self, mut pid: u32) -> u32 {
@@ -280,13 +295,22 @@ impl Procs {
         }
         pid
     }
+    /// A wrapper such as npm/sh may own the actual MCP server several levels down.
+    fn mcp_service(&self, root: u32) -> bool {
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if is_mcp_command(self.args(pid)) { return true; }
+            stack.extend(self.children(pid));
+        }
+        false
+    }
     /// Commands the agent is running. MCP servers are skipped; Claude Code's shell wrapper is unwrapped to the
     /// command inside its `eval '...'`.
     fn jobs(&self, agent: u32) -> Vec<Job> {
         let mut out = Vec::new();
         for &c in self.children(agent) {
             let a = self.args(c);
-            if a.contains("mcp-server") || a.contains("-mcp") || a.contains("/mcp") || a.contains("mcp_server") {
+            if self.mcp_service(c) {
                 continue;
             }
             let cmd = unwrap_shell(a);
@@ -297,6 +321,37 @@ impl Procs {
         }
         out.sort_by_key(|j| j.secs);
         out
+    }
+}
+
+/// Match MCP launchers, including CLI subcommands, rather than task text mentioning MCP.
+fn is_mcp_command(args: &str) -> bool {
+    let words: Vec<_> = args.split_whitespace().collect();
+    let exe = words.first().unwrap_or(&"").rsplit('/').next().unwrap_or("");
+    let server_name = words.iter().any(|w| w.contains("mcp-server") || w.contains("mcp_server") || w.ends_with("/mcp") || w.ends_with("-mcp"));
+    let launcher = matches!(exe, "npm" | "npx" | "node" | "python" | "python3" | "uv" | "uvx" | "deno" | "docker" | "podman")
+        || exe.starts_with("rea-agents");
+    (server_name && (launcher || exe.contains("mcp-server") || exe.contains("mcp_server") || exe.ends_with("-mcp"))) || (launcher && words.iter().skip(1).any(|w| w.trim_matches(['\'', '"']) == "mcp"))
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    #[test]
+    fn mcp_services_are_not_jobs_but_real_commands_still_are() {
+        let mut ps = Procs { info: HashMap::new(), kids: HashMap::new() };
+        for (pid,parent,args) in [
+            (1,0,"codex"), (2,1,"npm exec rea-agents@6.7.0 mcp"),
+            (3,1,"sh -c start-service"), (4,3,"node /app/rea-agents mcp"),
+            (5,1,"rg mcp src/"), (6,1,"python3 train.py"), (7,1,"rg mcp-server src/"),
+        ] {
+            ps.info.insert(pid,(parent,10,args.into()));
+            ps.kids.entry(parent).or_default().push(pid);
+        }
+        let jobs = ps.jobs(1);
+        assert_eq!(jobs.len(),3);
+        assert!(jobs.iter().any(|j| j.cmd == "rg mcp src/"));
+        assert!(jobs.iter().any(|j| j.cmd == "python3 train.py"));
     }
 }
 
@@ -355,7 +410,9 @@ struct Rx {
     frame: Regex,
 }
 
+#[derive(Clone, Default)]
 struct Usage {
+    label: String,
     pct: Option<f64>,
     resets_in: Option<u64>,
     age: Option<u64>,
@@ -379,6 +436,7 @@ struct App {
     prev_subs: HashMap<String, String>,
     note: String,
     own: String,
+    collection_error: Option<String>,
 }
 
 fn now() -> u64 {
@@ -414,7 +472,7 @@ fn capture(pane: &str, lines: u32) -> Vec<String> {
 }
 
 fn read_usage() -> Usage {
-    let mut u = Usage { pct: None, resets_in: None, age: None };
+    let mut u = Usage { label: "Claude 5h quota".into(), ..Usage::default() };
     if let Ok(txt) = std::fs::read_to_string(&cfg().rate_file) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
             let t = now();
@@ -426,14 +484,30 @@ fn read_usage() -> Usage {
     u
 }
 
-fn collect(rx: &Rx, prev_subs: &mut HashMap<String, String>) -> Vec<Row> {
+/// Shared LAST selection for Claude and Codex: latest meaningful pane output.
+fn pane_last(pane: &[String], rx: &Rx, ticking: bool, subs: &[&str]) -> String {
+    let skip = ["bypass permissions", "for shortcuts", "auto mode on", "Update installed", "| Ctx:"];
+    let body: Vec<&str> = pane.iter().map(|l|l.trim())
+        .filter(|l|!l.is_empty() && !rx.frame.is_match(l) && !skip.iter().any(|k|l.contains(k)) && !l.starts_with('>'))
+        .filter(|l|ticking || !(rx.sub.is_match(l) || *l=="● main" || *l=="◯ main")).collect();
+    let said=body.iter().rev().find(|l|l.starts_with('●') || l.starts_with('•') || l.starts_with('⏺'));
+    (if ticking {subs.last().copied()} else {None}).or(said.copied()).or(body.last().copied()).unwrap_or("").to_string()
+}
+
+fn collect(rx: &Rx, prev_subs: &mut HashMap<String, String>) -> io::Result<Vec<Row>> {
     let fmt = "#{session_name}\t#{window_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}";
     let t = now();
     let ps = procs();
     let done_at = Regex::new(r"· done (\d{1,2}):(\d{2})").unwrap();
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
-    for line in sh(&["tmux", "list-panes", "-a", "-F", fmt]).lines() {
+    let output=Command::new("tmux").args(["list-panes","-a","-F",fmt]).output()?;
+    if !output.status.success() {
+        let message=String::from_utf8_lossy(&output.stderr);
+        if message.contains("no server running on ") || message.trim()=="no sessions" || (message.starts_with("error connecting to ") && message.trim_end().ends_with("(No such file or directory)")) {return Ok(Vec::new())}
+        return Err(io::Error::other(format!("tmux list-panes failed: {}",message.trim())));
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
         let p: Vec<&str> = line.split('\t').collect();
         if p.len() < 5 || !seen.insert(p[0].to_string()) {
             continue;
@@ -442,13 +516,37 @@ fn collect(rx: &Rx, prev_subs: &mut HashMap<String, String>) -> Vec<Row> {
         // "· done HH:MM" stamp of the last finished turn when the pane shows one (see below).
         let mut idle = t.saturating_sub(p[1].parse::<u64>().unwrap_or(0));
         let agent_pid = p.get(5).and_then(|x| x.parse::<u32>().ok()).and_then(|pp| ps.agent(pp));
+        let is_codex = p[2] == "codex" || agent_pid.is_some_and(|a| codex::is_process(ps.args(a)));
         let jobs = agent_pid.map(|a| ps.jobs(a)).unwrap_or_default();
-        let since_api = agent_pid.and_then(last_api).map(|a| t.saturating_sub(a));
-        let plan = agent_pid.and_then(session_id).map(|sid| plan_of(&sid)).unwrap_or_default();
+        if is_codex {
+            let data = agent_pid.and_then(|pid| codex::read(pid,p[3],ps.args(pid)));
+            let st = match &data {
+                Some(d) if d.ask => St::Ask,
+                Some(d) if d.working==Some(true) => St::Work,
+                Some(d) if d.working==Some(false) => St::Idle,
+                _ => St::Idle,
+            };
+            let pane_last=pane_last(&capture(p[4],40),rx,false,&[]);
+            let since_api=data.as_ref().and_then(|d|d.last_response).map(|at|t.saturating_sub(at));
+            let quotas=data.as_ref().map(|d|d.quotas.clone()).unwrap_or_default();
+            rows.push(Row {
+                st, codex:true, needs_probe:data.as_ref().is_none_or(|d|d.needs_probe), quota:quotas.first().cloned(), quota_windows:quotas,
+                provider:data.as_ref().map(|d|d.provider.clone()).unwrap_or_default(),
+                quota_status:if data.is_none() {"session_unavailable"} else if data.as_ref().is_some_and(|d|d.quotas.is_empty()) {"not_reported"} else {"recorded"}.into(),
+                idle:if st==St::Work {0} else {since_api.unwrap_or(0)}, name:p[0].into(),pane:p[4].into(),cwd:short_dir(p[3]),
+                task:data.as_ref().map(|d|d.plan.iter().find(|t|t.status=="in_progress" && !t.subject.trim().is_empty()).map(|t|t.subject.clone()).unwrap_or_else(||d.task.clone())).unwrap_or_default(),
+                model:data.as_ref().map(|d|d.model.clone()).unwrap_or_default(), ctx:data.as_ref().and_then(|d|d.ctx),
+                last:if pane_last.is_empty() {data.as_ref().map(|d|d.last.clone()).unwrap_or_default()} else {pane_last},subs:0,jobs,since_api,listing:false,
+                plan:data.map(|d|d.plan).unwrap_or_default(),
+            });
+            continue;
+        }
+        let since_api=agent_pid.and_then(last_api).map(|at|t.saturating_sub(at));
+        let plan=agent_pid.and_then(session_id).map(|sid|plan_of(&sid)).unwrap_or_default();
         let pane = capture(p[4], 40);
         let tail: Vec<&String> = pane.iter().rev().take(25).collect();
         let text = tail.iter().rev().map(|s| s.as_str()).collect::<Vec<_>>().join("\n");
-        let agent = matches!(p[2], "claude" | "node" | "codex" | "cursor-agent")
+        let agent = agent_pid.is_some() || matches!(p[2], "claude" | "node" | "codex" | "cursor-agent")
             || text.contains("bypass permissions")
             || text.contains("? for shortcuts")
             || text.contains("auto mode on");
@@ -492,21 +590,10 @@ fn collect(rx: &Rx, prev_subs: &mut HashMap<String, String>) -> Vec<Row> {
             }
             St::Shell => {}
         }
-        let skip = ["bypass permissions", "for shortcuts", "auto mode on", "Update installed", "| Ctx:"];
-        let body: Vec<&str> = pane
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !rx.frame.is_match(l) && !skip.iter().any(|k| l.contains(k)) && !l.starts_with('>'))
-            .filter(|l| ticking || !(rx.sub.is_match(l) || *l == "● main" || *l == "◯ main"))
-            .collect();
-        let said = body.iter().rev().find(|l| l.starts_with('●') || l.starts_with('•') || l.starts_with('⏺'));
-        let last = (if ticking { subs.last().copied() } else { None })
-            .or(said.copied())
-            .or(body.last().copied())
-            .unwrap_or("")
-            .to_string();
+        let last=pane_last(&pane,rx,ticking,&subs);
         rows.push(Row {
             st,
+            codex:false,needs_probe:false,quota:None,quota_windows:Vec::new(),provider:String::new(),quota_status:"not_applicable".into(),
             idle,
             name: p[0].to_string(),
             pane: p[4].to_string(),
@@ -522,8 +609,8 @@ fn collect(rx: &Rx, prev_subs: &mut HashMap<String, String>) -> Vec<Row> {
             plan,
         });
     }
-    rows.sort_by(|a, b| (a.st, a.idle).cmp(&(b.st, b.idle)));
-    rows
+    rows.sort_by_key(|r|(r.st,r.idle));
+    Ok(rows)
 }
 
 impl App {
@@ -553,6 +640,7 @@ impl App {
             rename: None,
             prev_subs: HashMap::new(),
             note: String::new(),
+            collection_error:None,
             own: if std::env::var_os("TMUX").is_some() { sh(&["tmux", "display-message", "-p", "#S"]).trim().to_string() } else { String::new() },
         };
         a.refresh();
@@ -588,7 +676,10 @@ impl App {
 
     fn refresh(&mut self) {
         let keep = self.selected().map(|r| r.name.clone());
-        self.rows = collect(&self.rx, &mut self.prev_subs);
+        match collect(&self.rx,&mut self.prev_subs) {
+            Ok(rows)=>{self.rows=rows;if self.collection_error.take().is_some() {self.note.clear();}},
+            Err(e)=>{self.collection_error=Some(e.to_string());self.note=e.to_string();self.refreshed=Instant::now();return;}
+        }
         self.usage = read_usage();
         self.refreshed = Instant::now();
         self.refilter(keep);
@@ -680,6 +771,7 @@ fn st_cell(r: &Row) -> Cell<'static> {
 
 /// Time left before the session's prompt cache expires; after that its next turn rewrites the whole context.
 fn cache_cell(r: &Row, ttl: u64) -> Cell<'static> {
+    if r.codex { return Cell::from(""); }
     let Some(since) = r.since_api else { return Cell::from("") };
     let line = if r.st == St::Work {
         Line::from("live").style(Style::new().fg(Color::LightGreen))
@@ -721,13 +813,17 @@ fn ctx_cell(c: Option<u16>) -> Cell<'static> {
 
 fn draw(f: &mut Frame, app: &mut App) {
     let [head, body, foot] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(8), Constraint::Length(1)]).areas(f.area());
+        Layout::vertical([Constraint::Length(if app.selected().is_some_and(|r| r.codex && r.quota_windows.len() > 1) { 4 } else { 3 }), Constraint::Min(8), Constraint::Length(1)]).areas(f.area());
     let [list, prev] = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
     let [h_use, h_cnt] = Layout::horizontal([Constraint::Length(46), Constraint::Min(20)]).areas(head);
 
-    // header: 5h quota gauge
-    let u = &app.usage;
-    let stale = u.age.map_or(true, |a| a > 900);
+    // Header quota follows the selected agent; never apply Claude limits to Codex.
+    let codex_quota = Usage { label: "Codex quota".into(), ..Usage::default() };
+    let u = match app.selected() {
+        Some(r) if r.codex => r.quota.as_ref().unwrap_or(&codex_quota),
+        _ => &app.usage,
+    };
+    let stale = u.pct.is_some() && u.age.is_none_or(|a| a > 900);
     let pct = u.pct.unwrap_or(0.0);
     let gcol = if stale { Color::DarkGray } else if pct >= 85.0 { Color::LightRed } else if pct >= 60.0 { Color::Yellow } else { Color::LightGreen };
     let label = match (u.pct, stale) {
@@ -735,14 +831,35 @@ fn draw(f: &mut Frame, app: &mut App) {
         (Some(p), true) => format!("{p:.0}% (stale reading, {} old)", u.age.map(age).unwrap_or_else(|| "?".into())),
         _ => "unknown".into(),
     };
+    if let Some(r) = app.selected().filter(|r| r.codex) {
+        let lines: Vec<Line> = if r.quota_windows.is_empty() {
+            vec![Line::styled(if r.quota_status == "not_reported" { "Provider did not report quota" } else { "Session telemetry unavailable" }, Style::new().fg(Color::DarkGray))]
+        } else {
+            r.quota_windows.iter().map(|q| {
+                let remaining = 100.0 - q.pct.unwrap_or(0.0);
+                let window = q.label.strip_prefix("Codex ").unwrap_or(&q.label).trim_end_matches(" quota");
+                let old = q.age.is_none_or(|a| a > 900);
+                let reset = if q.resets_in == Some(0) { "reset passed; refresh in Codex".into() }
+                    else if old { format!("recorded {} ago", q.age.map(age).unwrap_or_else(|| "?".into())) }
+                    else { format!("reset {}", q.resets_in.map(age).unwrap_or_else(|| "?".into())) };
+                let color = if old || q.resets_in == Some(0) { Color::DarkGray } else if remaining < 15.0 { Color::LightRed } else { Color::LightGreen };
+                Line::styled(format!("{window}: {remaining:.0}% left · {reset}"), Style::new().fg(color))
+            }).collect()
+        };
+        let title = if !r.quota_windows.is_empty() { " Codex quota · recorded ".into() }
+            else if !r.provider.is_empty() { format!(" Provider quota · {} ", r.provider) }
+            else { " Codex quota · unavailable ".into() };
+        f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title)), h_use);
+    } else {
     f.render_widget(
         Gauge::default()
-            .block(Block::bordered().title(" Claude 5h quota "))
+            .block(Block::bordered().title(format!(" {} ", u.label)))
             .gauge_style(Style::new().fg(gcol).bg(Color::Black))
             .ratio((pct / 100.0).clamp(0.0, 1.0))
             .label(label),
         h_use,
     );
+    }
 
     // header: counts
     let cnt = |s: St| app.rows.iter().filter(|r| r.st == s).count();
@@ -793,7 +910,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             let task = if r.task.is_empty() { r.cwd.clone() } else { r.task.clone() };
             let row = ratatui::widgets::Row::new(vec![
                 st_cell(r),
-                Cell::from(Line::from(if r.listing { "list".to_string() } else if r.st == St::Work { "-".to_string() } else { age(r.idle) }).alignment(Alignment::Right)),
+                Cell::from(Line::from(if r.listing { "list".to_string() } else if r.codex && r.since_api.is_none() && r.st != St::Work { String::new() } else if r.st == St::Work { "-".to_string() } else { age(r.idle) }).alignment(Alignment::Right)),
                 Cell::from(Line::from(if r.jobs.is_empty() { String::new() } else { r.jobs.len().to_string() }).alignment(Alignment::Right))
                     .style(Style::new().fg(Color::LightYellow)),
                 cache_cell(r, ttl),
@@ -923,7 +1040,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         Some(r) => format!(
             " {} · {}{} · {} ",
             r.name,
-            if r.model.is_empty() { "agent".to_string() } else { r.model.clone() },
+            if r.codex { if r.model.is_empty() { "Codex".into() } else { format!("Codex · {}", r.model) } } else if r.model.is_empty() { "agent".to_string() } else { r.model.clone() },
             if r.subs > 0 { format!(" · {} subagent(s) listed", r.subs) } else { String::new() },
             r.cwd
         ),
@@ -1001,13 +1118,78 @@ fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn main() -> io::Result<()> {
-    if std::env::args().any(|a| a == "-h" || a == "--help") {
-        println!("fleet: read-only dashboard of tmux agent sessions.\nKeys: arrows or j/k move, Enter open a session (detach with prefix+d to come back), n rename a session, x end a session (asks first),\n/ filter, v cycle view, r refresh, q quit.\nSettings: ~/.config/fleet/config or FLEET_PINNED, FLEET_WORKSPACE, FLEET_RATE_FILE (see README).\nPlain-text version: fleet.sh in the repository.");
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref().is_some_and(|a| a == "--run-agent") {return launch::run_agent(args);}
+    if first.as_deref().is_some_and(|a| a == "--json") {
+        let app = App::new();
+        if let Some(error)=app.collection_error {return Err(io::Error::other(error));}
+        let rows = app.rows;
+        let snapshot: Vec<_> = rows.iter().map(|r| serde_json::json!({
+            "provider": r.provider, "quota_status": r.quota_status,
+            "session": r.name, "pane": r.pane, "agent": if r.codex { "codex" } else { "other" },
+            "state": match r.st { St::Ask => "ASK", St::Work => "WORK", St::Idle => "IDLE", St::Shell => "SHELL" },
+            "idle": r.idle, "context_used_percent": r.ctx, "model": r.model, "task": r.task,
+            "last": r.last, "jobs": r.jobs.iter().map(|j| serde_json::json!({"command":j.cmd,"seconds":j.secs})).collect::<Vec<_>>(),
+            "plan": r.plan.iter().map(|t| serde_json::json!({"step":t.subject,"status":t.status})).collect::<Vec<_>>(),
+            "quota": r.quota.as_ref().map(|u| serde_json::json!({"label":u.label,"used_percent":u.pct,"resets_in":u.resets_in,"age":u.age,"remaining_percent":u.pct.map(|p|100.0-p)})),
+            "quota_windows": r.quota_windows.iter().map(|u| serde_json::json!({"label":u.label,"used_percent":u.pct,"remaining_percent":u.pct.map(|p|100.0-p),"resets_in":u.resets_in,"age":u.age,"source":r.quota_status})).collect::<Vec<_>>(),
+        })).collect();
+        println!("{}", serde_json::to_string(&snapshot)?);
         return Ok(());
     }
+    if first.as_deref().is_some_and(|a| a == "-h" || a == "--help") {
+        println!("fleet: dashboard of tmux agent sessions.\nUsage: fleet [--json | codex*|claude* [AGENT_ARGS...]]\nfleet codex / fleet claude starts and enters a new tmux agent session in the current directory; detach returns to the dashboard. Running fleet alone opens the dashboard.\nKeys: arrows or j/k move, Enter open a session (detach with prefix+d to come back), n rename a session, x end a session (asks first),\n/ filter, v cycle view, r refresh, q quit.\nSettings: ~/.config/fleet/config or FLEET_PINNED, FLEET_WORKSPACE, FLEET_RATE_FILE (see README).\nPlain-text version: fleet.sh in the repository.");
+        return Ok(());
+    }
+    let launched = match first {
+        None => None,
+        Some(command) if launch::supported(&command) => {
+            let launch_args = launch::resolve(&command)?;
+            let mut agent_args: Vec<_> = args.collect();
+            // Give each managed Codex its own backend and open session files,
+            // including when a resume picker switches to an existing thread.
+            if command.to_str().is_some_and(|s|s.starts_with("codex")) && !agent_args.iter().any(|a|a=="--no-daemon") {
+                agent_args.insert(0,"--no-daemon".into());
+            }
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            let name = format!("{}-{stamp}-{}", command.to_string_lossy(), std::process::id());
+            let environment=launch::Environment::new()?;
+            let output = Command::new("tmux")
+                .args(["new-session", "-d", "-s", &name, "-c"])
+                .arg(std::env::current_dir()?)
+                .arg(std::env::current_exe()?)
+                .arg("--run-agent")
+                .arg(environment.socket())
+                .args(launch_args)
+                .args(agent_args)
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!("could not start agent: {}", String::from_utf8_lossy(&output.stderr).trim())));
+            }
+            environment.send()?;
+            Some(name)
+        }
+        Some(command) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown command: {} (use fleet --help)", command.to_string_lossy()))),
+    };
     let mut app = App::new();
+    if let Some(name) = launched {
+        // Enter the new agent immediately. The dashboard starts after detach,
+        // just as it resumes after opening a session from the table.
+        app.note = attach(&name);
+        app.view = View::All;
+        app.refresh();
+        app.refilter(Some(name));
+    }
     let mut term = ratatui::init();
+    let mut probe_scan=Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
     loop {
+        if probe_scan.elapsed()>=Duration::from_secs(5) {
+            for row in &app.rows {
+                if row.codex && row.needs_probe {codex_probe::schedule(&row.pane);}
+            }
+            probe_scan=Instant::now();
+        }
         term.draw(|f| draw(f, &mut app))?;
         if event::poll(Duration::from_millis(250))? {
             if let Event::Key(k) = event::read()? {
@@ -1034,7 +1216,7 @@ fn main() -> io::Result<()> {
                                         app.prev_subs.insert(new.clone(), v);
                                     }
                                     app.note = msg;
-                                    app.rows = collect(&app.rx, &mut app.prev_subs);
+                                    app.refresh();
                                     app.refreshed = Instant::now();
                                     app.refilter(Some(new));
                                 }
@@ -1101,6 +1283,7 @@ fn main() -> io::Result<()> {
                             } else {
                                 ratatui::restore();
                                 app.note = attach(&name);
+                                codex_probe::forget_all();
                                 term = ratatui::init();
                                 term.clear()?;
                                 app.refresh();
