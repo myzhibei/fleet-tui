@@ -28,6 +28,7 @@ mod launch;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{prelude::*, widgets::*};
 use regex::Regex;
+use ansi_to_tui::IntoText;
 
 /// Local settings, read once from `~/.config/fleet/config` (`key=value` lines) and overridden by environment variables.
 ///   pinned    / FLEET_PINNED     comma-separated session names shown as status lights in the header and marked in the table
@@ -426,7 +427,7 @@ struct App {
     view: View,
     query: String,
     typing: bool,
-    preview: Vec<String>,
+    preview: Vec<Line<'static>>,
     preview_of: String,
     usage: Usage,
     refreshed: Instant,
@@ -469,6 +470,14 @@ fn capture(pane: &str, lines: u32) -> Vec<String> {
         .lines()
         .map(|l| l.trim_end().to_string())
         .collect()
+}
+
+fn capture_preview(pane: &str, lines: u32) -> Vec<Line<'static>> {
+    let start = format!("-{lines}");
+    let ansi = sh(&["tmux", "capture-pane", "-p", "-e", "-t", pane, "-S", &start]);
+    // Parse the whole capture so styles survive line breaks and viewport clipping.
+    ansi.into_text().map(|text| text.lines)
+        .unwrap_or_else(|_| capture(pane, lines).into_iter().map(Line::raw).collect())
 }
 
 fn read_usage() -> Usage {
@@ -688,8 +697,8 @@ impl App {
     fn load_preview(&mut self) {
         match self.selected().map(|r| (r.name.clone(), r.pane.clone())) {
             Some((name, pane)) => {
-                self.preview = capture(&pane, 200);
-                while self.preview.last().is_some_and(|l| l.trim().is_empty()) {
+                self.preview = capture_preview(&pane, 200);
+                while self.preview.last().is_some_and(|l| l.spans.iter().all(|s| s.content.trim().is_empty())) {
                     self.preview.pop();
                 }
                 self.preview_of = name;
@@ -1026,20 +1035,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     // preview of the selected pane
     let h = prev.height.saturating_sub(2) as usize;
     let from = app.preview.len().saturating_sub(h);
-    let lines: Vec<Line> = app.preview[from..]
-        .iter()
-        .map(|l| {
-            let t = l.trim_start();
-            let style = if t.starts_with('●') || t.starts_with('⏺') || t.starts_with('•') {
-                Style::new().fg(Color::White)
-            } else if t.starts_with('❯') || t.starts_with('>') {
-                Style::new().fg(Color::LightYellow)
-            } else {
-                Style::new().fg(Color::Gray)
-            };
-            Line::styled(l.clone(), style)
-        })
-        .collect();
+    let lines = app.preview[from..].to_vec();
     let ptitle = match app.selected() {
         Some(r) => format!(
             " {} · {}{} · {} ",

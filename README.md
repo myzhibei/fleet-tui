@@ -2,7 +2,7 @@
 
 A terminal dashboard for people who run many coding agents in tmux. It shows every tmux session on one screen: which
 agents are working, which are waiting for an answer, which are idle, how full each context window is, and a live
-preview of the selected pane.
+preview of the selected pane, with its original colors.
 
 It never calls a model, so watching it costs no tokens. It reads state with `tmux list-panes` and `tmux capture-pane`
 and local session files. Unbound resumed Codex sessions may receive `/status` to recover their session id.

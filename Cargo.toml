@@ -10,6 +10,7 @@ crossterm = "0.28"
 regex = "1"
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+ansi-to-tui = { version = "7.0.0", default-features = false }
 
 [profile.release]
 opt-level = 2

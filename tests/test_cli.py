@@ -464,6 +464,31 @@ sleep 60
         self.assertEqual(self.snapshot()[0]['task'],'Renamed session')
         self.detach(proc,master)
 
+    def test_preview_preserves_terminal_colors_and_resets(self):
+        self.env.pop('NO_COLOR',None)
+        marker=self.fake_agent('codex')
+        sequence=('\x1b[31mCOLOR_RED\x1b[0m '
+                  '\x1b[38;5;202mCOLOR_INDEXED\x1b[0m '
+                  '\x1b[38;2;12;34;56mCOLOR_RGB\x1b[0m\n'
+                  '\x1b[32mCOLOR_GREEN_FIRST\nCOLOR_GREEN_NEXT\x1b[0m NORMAL_RESET\n'
+                  '\x1b[48;5;17mCOLOR_BG\x1b[0m')
+        body=self.root/'agent-body.sh'
+        body.write_text(body.read_text().replace('sleep 60',"printf '%s\\n' '"+sequence+"'\nsleep 60"))
+        subprocess.run([str(self.bin/'tmux'),'new-session','-d','-s','codex-colors','-c',str(self.project),str(self.bin/'codex')],env=self.env,check=True)
+        for _ in range(100):
+            if marker.exists():break
+            time.sleep(.05)
+        subprocess.run([str(self.bin/'tmux'),'new-session','-d','-s','dashboard','-x','180','-y','40',str(BINARY)],env=self.env,check=True)
+        for _ in range(100):
+            styled=subprocess.check_output([str(self.bin/'tmux'),'capture-pane','-p','-e','-t','dashboard:0.0'],env=self.env,text=True)
+            if any(code+'COLOR_RED' in styled for code in ['\x1b[31m','\x1b[38;5;1m']):break
+            time.sleep(.05)
+        self.assertRegex(styled,'\x1b\\[(?:31|38;5;1)mCOLOR_RED')
+        self.assertIn('\x1b[38;5;202mCOLOR_INDEXED',styled)
+        self.assertIn('\x1b[38;2;12;34;56mCOLOR_RGB',styled)
+        self.assertIn('COLOR_GREEN_NEXT\x1b[39m NORMAL_RESET',styled)
+        self.assertIn('\x1b[48;5;17mCOLOR_BG',styled)
+
     def test_missing_cli_fails_before_opening_dashboard(self):
         env = dict(self.env, PATH=str(self.bin))
         result = subprocess.run([str(BINARY),'codex'], env=env,capture_output=True,text=True)
