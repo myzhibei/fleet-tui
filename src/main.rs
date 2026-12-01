@@ -814,7 +814,11 @@ fn ctx_cell(c: Option<u16>) -> Cell<'static> {
 fn draw(f: &mut Frame, app: &mut App) {
     let [head, body, foot] =
         Layout::vertical([Constraint::Length(if app.selected().is_some_and(|r| r.codex && r.quota_windows.len() > 1) { 4 } else { 3 }), Constraint::Min(8), Constraint::Length(1)]).areas(f.area());
-    let [list, prev] = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(body);
+    // Fit the visible sessions plus header and borders; keep scrolling for long lists.
+    let list_height = app.shown.len().saturating_add(3).max(4)
+        .min((usize::from(body.height) * 58 / 100).max(4))
+        .min(usize::from(body.height)) as u16;
+    let [list, prev] = Layout::vertical([Constraint::Length(list_height), Constraint::Min(0)]).areas(body);
     let [h_use, h_cnt] = Layout::horizontal([Constraint::Length(46), Constraint::Min(20)]).areas(head);
 
     // Header quota follows the selected agent; never apply Claude limits to Codex.
